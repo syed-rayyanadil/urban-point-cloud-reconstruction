@@ -222,8 +222,13 @@ def train_epoch(epoch, model, optimizer, loader, device, cd_loss_fn, cfg, log, s
     latest_existing = latest_gt = latest_recon = None
 
     for batch_idx, batch in enumerate(loader, 1):
+        pc_labels = None
         if is_context_model:
-            existing, missing, gt, pc = batch
+            if len(batch) == 5:
+                existing, missing, gt, pc, pc_labels = batch
+                pc_labels = pc_labels.to(device)
+            else:
+                existing, missing, gt, pc = batch
             existing = existing.to(device)   # [B, N, 3]
             missing  = missing.to(device)    # [B, N, 3]
             gt       = gt.to(device)         # [B, N, 3]
@@ -241,7 +246,10 @@ def train_epoch(epoch, model, optimizer, loader, device, cd_loss_fn, cfg, log, s
         # ---- Forward pass (AMP autocast if enabled) ----
         with autocast(enabled=use_amp):
             if is_context_model:
-                reconstruction, mu, logvar = model(existing, missing, pc=pc, epoch=epoch, device=device)
+                if pc_labels is not None:
+                    reconstruction, mu, logvar = model(existing, missing, pc=pc, epoch=epoch, device=device, pc_labels=pc_labels)
+                else:
+                    reconstruction, mu, logvar = model(existing, missing, pc=pc, epoch=epoch, device=device)
             else:
                 reconstruction, mu, logvar = model(existing, missing, epoch, device)
 
@@ -310,8 +318,13 @@ def val_epoch(model, loader, device, cd_loss_fn, cfg, is_context_model=False, us
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(loader, 1):
+            pc_labels = None
             if is_context_model:
-                existing, missing, gt, pc = batch
+                if len(batch) == 5:
+                    existing, missing, gt, pc, pc_labels = batch
+                    pc_labels = pc_labels.to(device)
+                else:
+                    existing, missing, gt, pc = batch
                 existing = existing.to(device)
                 missing  = missing.to(device)
                 gt       = gt.to(device)
@@ -326,7 +339,10 @@ def val_epoch(model, loader, device, cd_loss_fn, cfg, is_context_model=False, us
 
             with autocast(enabled=use_amp):
                 if is_context_model:
-                    reconstruction = model(existing, missing, pc=pc, epoch=0, device=device)
+                    if pc_labels is not None:
+                        reconstruction = model(existing, missing, pc=pc, epoch=0, device=device, pc_labels=pc_labels)
+                    else:
+                        reconstruction = model(existing, missing, pc=pc, epoch=0, device=device)
                 else:
                     reconstruction = model(existing, missing, 0, device)
 
@@ -346,6 +362,16 @@ def train(cfg=CONFIG):
     os.makedirs(cfg['plot_dir'], exist_ok=True)
 
     log, log_path = setup_logging(cfg['log_dir'])
+
+    if cfg.get('seed') is not None:
+        import random as _random
+        _seed = int(cfg['seed'])
+        _random.seed(_seed)
+        np.random.seed(_seed)
+        torch.manual_seed(_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(_seed)
+        log.info(f'  Fixed Seed     : {_seed}')
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
@@ -412,6 +438,8 @@ def train(cfg=CONFIG):
     if is_context_model:
         neighbor_map_path = cfg.get('neighbor_map_path', 'datasets/neighbor_map.json')
         tile_centroids_path = cfg.get('tile_centroids_path', 'datasets/tile_centroids.json')
+        use_semantic_labels = bool(cfg.get('use_semantic_labels', False))
+        val_split = cfg.get('val_split', 'test')
 
         train_loader = get_context_dataloader(
             split              = 'train',
@@ -421,30 +449,21 @@ def train(cfg=CONFIG):
             as_tuple           = True,
             neighbor_map_path  = neighbor_map_path,
             tile_centroids_path= tile_centroids_path,
+            use_semantic_labels= use_semantic_labels,
         )
 
-        val_dataset = ContextSensatUrbanDataset(
-            split              = 'test',
+        val_loader = get_context_dataloader(
+            split              = val_split,
             data_root          = cfg['data_root'],
+            batch_size         = cfg['batch_size'],
             n_points           = cfg['n_points'],
+            num_workers        = cfg['num_workers'],
+            as_tuple           = True,
             neighbor_map_path  = neighbor_map_path,
             tile_centroids_path= tile_centroids_path,
+            use_semantic_labels= use_semantic_labels,
         )
-        val_loader = DataLoader(
-            val_dataset,
-            batch_size         = cfg['batch_size'],
-            shuffle            = False,
-            num_workers        = cfg['num_workers'],
-            pin_memory         = True,
-            persistent_workers = (cfg['num_workers'] > 0),
-            drop_last          = False,
-            collate_fn         = lambda batch: (
-                torch.stack([b['Pe']     for b in batch]),
-                torch.stack([b['Pm']     for b in batch]),
-                torch.stack([b['Target'] for b in batch]),
-                torch.stack([b['Pc']     for b in batch]),
-            )
-        )
+        log.info(f'  Val Split      : {val_split} | Semantic Labels: {use_semantic_labels}')
     else:
         train_loader = get_dataloader(
             split       = 'train',
@@ -662,8 +681,39 @@ if __name__ == '__main__':
         default='base_hyperpocket.default',
         help=f'Configuration key to run. Available: {list_available_configs()}'
     )
+    parser.add_argument('--data_root', type=str, default=None, help='Optional override for dataset root directory')
+    parser.add_argument('--epochs', type=int, default=None, help='Optional override for number of epochs')
+    parser.add_argument('--save_dir', type=str, default=None, help='Optional override for output experiment directory')
+    parser.add_argument('--num_workers', type=int, default=None, help='Optional override for DataLoader num_workers')
+    parser.add_argument('--seed', type=int, default=None, help='Optional override for random seed')
+    parser.add_argument('--val_split', type=str, default=None, help='Optional override for validation split name')
+    parser.add_argument('--no_wandb', action='store_true', help='Disable WandB logging')
     args, unknown = parser.parse_known_args()
 
     selected_cfg = get_config(args.config)
+    if args.data_root:
+        selected_cfg['data_root'] = args.data_root
+        nb_cand = os.path.join(args.data_root, 'neighbor_map.json')
+        c_cand  = os.path.join(args.data_root, 'tile_centroids.json')
+        if os.path.isfile(nb_cand):
+            selected_cfg['neighbor_map_path'] = nb_cand
+        if os.path.isfile(c_cand):
+            selected_cfg['tile_centroids_path'] = c_cand
+    if args.epochs is not None:
+        selected_cfg['epochs'] = args.epochs
+    if args.save_dir:
+        selected_cfg['exp_dir']  = args.save_dir
+        selected_cfg['save_dir'] = os.path.join(args.save_dir, 'checkpoints')
+        selected_cfg['log_dir']  = os.path.join(args.save_dir, 'logs')
+        selected_cfg['plot_dir'] = os.path.join(args.save_dir, 'plots')
+    if args.num_workers is not None:
+        selected_cfg['num_workers'] = args.num_workers
+    if args.seed is not None:
+        selected_cfg['seed'] = args.seed
+    if args.val_split:
+        selected_cfg['val_split'] = args.val_split
+    if args.no_wandb:
+        selected_cfg['use_wandb'] = False
+
     print(f"\n[CONFIG] Loaded: '{args.config}' (WandB run: {selected_cfg.get('wandb_run_name')})\n")
     train(selected_cfg)

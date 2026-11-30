@@ -53,12 +53,16 @@ class CrossAttentionEncoder(nn.Module):
         dim_feedforward: int = 512,
         dropout: float = 0.0,
         num_queries: int = 4,
+        use_semantic_labels: bool = False,
+        num_classes: int = 13,
     ):
         super().__init__()
         self.output_size = output_size
         self.d_model = d_model
         self.num_heads = num_heads
         self.num_queries = num_queries
+        self.use_semantic_labels = use_semantic_labels
+        self.num_classes = num_classes
 
         # 1. Coordinate Projection MLP: [B, 1024, 3] -> [B, 1024, d_model]
         self.input_mlp = nn.Sequential(
@@ -69,6 +73,10 @@ class CrossAttentionEncoder(nn.Module):
             nn.LayerNorm(d_model),
             nn.LeakyReLU(negative_slope=0.2, inplace=True),
         )
+
+        # Optional per-point semantic label embedding (created ONLY when flag is True)
+        if self.use_semantic_labels:
+            self.label_emb = nn.Embedding(num_classes, d_model)
 
         # 2. Learnable Latent Query Seed Tensor: [1, num_queries, d_model]
         self.latents = nn.Parameter(torch.empty(1, num_queries, d_model))
@@ -100,17 +108,20 @@ class CrossAttentionEncoder(nn.Module):
             nn.Linear(num_queries * d_model, output_size),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, labels: torch.Tensor = None) -> torch.Tensor:
         """Forward pass for Context Point Cloud encoding.
 
         Args:
             x (torch.Tensor): Point cloud tensor of shape [B, 1024, 3] or [B, 3, 1024].
+            labels (torch.Tensor | None): Optional semantic class IDs [B, N] (LongTensor)
+                for neighbor context points. Required when use_semantic_labels=True.
 
         Returns:
             torch.Tensor: Latent context vector z_c of shape [B, output_size] (default 128).
 
         Raises:
-            ValueError: If input tensor does not have exactly 3 coordinate channels (X, Y, Z).
+            ValueError: If input tensor does not have exactly 3 coordinate channels (X, Y, Z),
+                or if use_semantic_labels=True and labels is None or mismatched in shape.
         """
         # Dimensionality check
         if x.dim() != 3:
@@ -136,6 +147,19 @@ class CrossAttentionEncoder(nn.Module):
         # 1. Project spatial coordinates into d_model token representations
         # tokens: [B, N, d_model]
         tokens = self.input_mlp(x)
+
+        # Optional semantic label embedding added right after input_mlp, before attention
+        if self.use_semantic_labels:
+            if labels is None:
+                raise ValueError(
+                    "CrossAttentionEncoder: use_semantic_labels=True requires 'labels' "
+                    "(LongTensor of shape [B, N]), but got None."
+                )
+            if labels.shape != (B, N):
+                raise ValueError(
+                    f"CrossAttentionEncoder: expected labels shape ({B}, {N}), got {tuple(labels.shape)}."
+                )
+            tokens = tokens + self.label_emb(labels.long())
 
         # 2. Expand learnable latent query seed across batch
         # queries: [B, num_queries, d_model]

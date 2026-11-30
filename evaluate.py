@@ -287,6 +287,16 @@ def run_evaluation(config_input=None):
         train_cfg.get('model_name') == 'context_hyperpocket'
         or train_cfg.get('use_context', False)
     )
+    use_semantic_labels = bool(train_cfg.get('use_semantic_labels', False))
+
+    label_mode = str(cfg.get('label_mode', 'real' if use_semantic_labels else 'none')).lower()
+    if label_mode not in ['real', 'shuffled', 'none']:
+        raise ValueError(f"Unknown label_mode '{label_mode}'. Expected 'real', 'shuffled', or 'none'.")
+    if use_semantic_labels and label_mode == 'none':
+        raise ValueError(
+            "--label_mode none is only allowed for models trained without semantic labels "
+            "(this checkpoint has use_semantic_labels=True; use 'real' or 'shuffled')."
+        )
 
     if is_context_model:
         model = ContextHyperPocketModel(train_cfg).to(device)
@@ -295,32 +305,37 @@ def run_evaluation(config_input=None):
 
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
-    print(f"Model ({'ContextHyperPocket' if is_context_model else 'HyperPocket'}) loaded successfully!")
+    print(
+        f"Model ({'ContextHyperPocket' if is_context_model else 'HyperPocket'}, "
+        f"semantic_labels={use_semantic_labels}, label_mode={label_mode}) loaded successfully!"
+    )
 
     # ---- 2. Load Dataset ----
-    print("\nLoading test dataset...")
+    eval_split = cfg.get('split', 'test')
+    print(f"\nLoading '{eval_split}' dataset...")
     # When seeded, force num_workers=0 to ensure bitwise reproducible sequential cuts and P_c resampling
     loader_workers = 0 if seed is not None else cfg.get('num_workers', 0)
 
     if is_context_model:
         test_loader = get_context_dataloader(
-            split              = 'test',
+            split              = eval_split,
             data_root          = cfg['data_root'],
             batch_size         = cfg.get('batch_size', 8),
             num_workers        = loader_workers,
             as_tuple           = True,
             neighbor_map_path  = cfg.get('neighbor_map_path', 'datasets/neighbor_map.json'),
             tile_centroids_path= cfg.get('tile_centroids_path', 'datasets/tile_centroids.json'),
+            use_semantic_labels= use_semantic_labels,
         )
     else:
         test_loader = get_dataloader(
-            split       = 'test',
+            split       = eval_split,
             data_root   = cfg['data_root'],
             batch_size  = cfg.get('batch_size', 8),
             num_workers = loader_workers,
             as_tuple    = True,
         )
-    print(f"Test dataset loaded with {len(test_loader.dataset)} blocks.")
+    print(f"Dataset ('{eval_split}') loaded with {len(test_loader.dataset)} blocks.")
 
     # ---- 3. Generative Inference Loop ----
     k_variants = cfg.get('k_variants', 10)
@@ -339,8 +354,12 @@ def run_evaluation(config_input=None):
     total_loaded = 0
 
     for batch in test_loader:
+        pc_labels = None
         if is_context_model:
-            existing, missing, gt, pc = batch
+            if len(batch) == 5:
+                existing, missing, gt, pc, pc_labels = batch
+            else:
+                existing, missing, gt, pc = batch
         else:
             existing, missing, gt, _ = batch
             pc = None
@@ -354,19 +373,21 @@ def run_evaluation(config_input=None):
                     missing[:keep],
                     gt[:keep],
                     pc[:keep] if pc is not None else None,
+                    pc_labels[:keep] if pc_labels is not None else None,
                 ))
                 total_loaded += keep
             break
         else:
-            batches.append((existing, missing, gt, pc))
+            batches.append((existing, missing, gt, pc, pc_labels))
             total_loaded += B
             if max_tiles is not None and total_loaded >= max_tiles:
                 break
 
     print(f"Evaluating on {total_loaded} tiles across {len(batches)} batch(es)...")
 
-    # If shuffled mode: replace each tile's P_c with the P_c of another random tile (seeded)
+    # If shuffled context_mode: replace each tile's P_c (and paired labels) with another random tile (seeded)
     shuffled_pcs_all = None
+    shuffled_lbl_all = None
     if is_context_model and context_mode == 'shuffled':
         all_pc_tensors = torch.cat([b[3] for b in batches], dim=0) # [total_loaded, N, 3] or [total_loaded, 3, N]
         rng_perm = np.random.RandomState(seed if seed is not None else 42)
@@ -377,6 +398,12 @@ def run_evaluation(config_input=None):
                     swap = (i + 1) % total_loaded
                     perm[i], perm[swap] = perm[swap], perm[i]
         shuffled_pcs_all = all_pc_tensors[perm]
+        if use_semantic_labels:
+            all_lbl_tensors = torch.cat([b[4] for b in batches], dim=0)
+            shuffled_lbl_all = all_lbl_tensors[perm]
+
+    # Seeded RNG for within-tile label shuffling (preserves class histogram, breaks geometry-label link)
+    label_shuf_rng = np.random.default_rng(seed if seed is not None else 42)
 
     all_generations   = []
     all_references    = []
@@ -392,7 +419,7 @@ def run_evaluation(config_input=None):
 
     print(f"Generating {k_variants} completions per test block...")
     with torch.no_grad():
-        for batch_idx, (existing, missing, gt, pc) in enumerate(tqdm(batches, desc="Evaluating")):
+        for batch_idx, (existing, missing, gt, pc, pc_labels) in enumerate(tqdm(batches, desc="Evaluating")):
             B = existing.size(0)
             existing = existing.to(device)
             missing  = missing.to(device)
@@ -412,6 +439,21 @@ def run_evaluation(config_input=None):
             else:
                 pc_cond = None
 
+            # Prepare neighbor context labels according to label_mode
+            if is_context_model and use_semantic_labels:
+                if context_mode == 'shuffled' and shuffled_lbl_all is not None:
+                    lbl_cond = shuffled_lbl_all[tile_offset:tile_offset + B].clone()
+                else:
+                    lbl_cond = pc_labels.clone()
+                if label_mode == 'shuffled':
+                    # Permute labels within each tile's context set (keeps class histogram)
+                    for bi in range(B):
+                        p_idx = label_shuf_rng.permutation(lbl_cond.size(1))
+                        lbl_cond[bi] = lbl_cond[bi, p_idx]
+                lbl_cond = lbl_cond.to(device)
+            else:
+                lbl_cond = None
+
             tile_offset += B
 
             # Generate k diverse completions
@@ -419,7 +461,10 @@ def run_evaluation(config_input=None):
             for j in range(k_variants):
                 noise = torch.randn(B, train_cfg['random_encoder_output_size'], device=device) * noise_sigma
                 if is_context_model:
-                    recon = model(existing, pm=None, pc=pc_cond, epoch=0, device=device, noise=noise, context_mode='true')
+                    if use_semantic_labels:
+                        recon = model(existing, pm=None, pc=pc_cond, epoch=0, device=device, noise=noise, context_mode='true', pc_labels=lbl_cond)
+                    else:
+                        recon = model(existing, pm=None, pc=pc_cond, epoch=0, device=device, noise=noise, context_mode='true')
                 else:
                     recon = model(existing, pm=None, epoch=0, device=device, noise=noise)
                 recon_xyz = recon.permute(0, 2, 1)
@@ -463,6 +508,7 @@ def run_evaluation(config_input=None):
                     'has_train_val_neighbor': bool(has_train_val),
                     'seed': seed,
                     'context_mode': context_mode,
+                    'label_mode': label_mode,
                 })
 
                 # Export Top N Diverse 3D PLY & PNG Visuals
@@ -510,7 +556,7 @@ def run_evaluation(config_input=None):
     # Save per-tile results CSV
     with open(csv_path, 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=[
-            'tile_id', 'CD', 'EMD', 'has_train_val_neighbor', 'seed', 'context_mode'
+            'tile_id', 'CD', 'EMD', 'has_train_val_neighbor', 'seed', 'context_mode', 'label_mode'
         ])
         writer.writeheader()
         for rec in per_tile_records:
@@ -528,6 +574,7 @@ def run_evaluation(config_input=None):
         'k_variants'        : k_variants,
         'noise_sigma'       : noise_sigma,
         'context_mode'      : context_mode,
+        'label_mode'        : label_mode,
         'seed'              : seed,
         'best_val_epoch'    : checkpoint.get('epoch'),
         'best_val_loss'     : checkpoint.get('val_loss'),
@@ -590,6 +637,25 @@ if __name__ == '__main__':
         help="Context conditioning mode: 'real' (standard P_c), 'shuffled' (P_c from random tile), or 'zero' (zeros of same shape)"
     )
     parser.add_argument(
+        '--label_mode',
+        type=str,
+        default=None,
+        choices=['real', 'shuffled', 'none'],
+        help="Semantic label mode for neighbor context points: 'real', 'shuffled' (within-tile permutation), or 'none' (only for non-label models)"
+    )
+    parser.add_argument(
+        '--data_root',
+        type=str,
+        default=None,
+        help='Optional override for dataset root directory'
+    )
+    parser.add_argument(
+        '--split',
+        type=str,
+        default='test',
+        help="Dataset split to evaluate (default: 'test')"
+    )
+    parser.add_argument(
         '--seed',
         type=int,
         default=None,
@@ -631,6 +697,17 @@ if __name__ == '__main__':
     if args.checkpoint:
         selected_cfg['model_path'] = args.checkpoint
     selected_cfg['context_mode'] = args.context_mode
+    if args.label_mode is not None:
+        selected_cfg['label_mode'] = args.label_mode
+    if args.data_root:
+        selected_cfg['data_root'] = args.data_root
+        nb_cand = os.path.join(args.data_root, 'neighbor_map.json')
+        c_cand  = os.path.join(args.data_root, 'tile_centroids.json')
+        if os.path.isfile(nb_cand):
+            selected_cfg['neighbor_map_path'] = nb_cand
+        if os.path.isfile(c_cand):
+            selected_cfg['tile_centroids_path'] = c_cand
+    selected_cfg['split'] = args.split
     if args.seed is not None:
         selected_cfg['seed'] = args.seed
     if args.output_dir:

@@ -140,6 +140,9 @@ class ContextHyperPocketModel(nn.Module):
             num_queries = cfg.get('ca_num_queries', 1)
             dim_ff = cfg.get('ca_dim_feedforward', 512)
             dropout = cfg.get('ca_dropout', 0.0)
+            use_semantic_labels = bool(cfg.get('use_semantic_labels', False))
+            num_classes = int(cfg.get('num_classes', 13))
+            self.use_semantic_labels = use_semantic_labels
             self.context_encoder = CrossAttentionEncoder(
                 output_size=self.context_sz,
                 d_model=d_model,
@@ -147,6 +150,8 @@ class ContextHyperPocketModel(nn.Module):
                 dim_feedforward=dim_ff,
                 dropout=dropout,
                 num_queries=num_queries,
+                use_semantic_labels=use_semantic_labels,
+                num_classes=num_classes,
             )
         elif self.context_encoder_type in ['mamba', 'point_mamba', 'pointmamba', 'ssm']:
             mamba_d_model    = cfg.get('mamba_d_model', 128)
@@ -195,6 +200,7 @@ class ContextHyperPocketModel(nn.Module):
         noise=None,
         use_context=None,
         context_mode="true",
+        pc_labels=None,
     ):
         """
         Args:
@@ -245,7 +251,10 @@ class ContextHyperPocketModel(nn.Module):
         mode = context_mode.lower() if isinstance(context_mode, str) else "true"
         if mode == "true":
             if pc is not None:
-                zc = self.context_encoder(pc)          # [B, context_sz]
+                if getattr(self, 'use_semantic_labels', False):
+                    zc = self.context_encoder(pc, labels=pc_labels)  # [B, context_sz]
+                else:
+                    zc = self.context_encoder(pc)          # [B, context_sz]
             else:
                 zc = torch.zeros(B, self.context_sz, device=device, dtype=ze.dtype)
         elif mode == "zeros":

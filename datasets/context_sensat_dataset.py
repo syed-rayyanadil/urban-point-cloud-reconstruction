@@ -84,33 +84,59 @@ class ContextSensatUrbanDataset(Dataset):
         transpose=False,
         neighbor_map_path="datasets/neighbor_map.json",
         tile_centroids_path="datasets/tile_centroids.json",
+        use_semantic_labels=False,
     ):
         super().__init__()
 
-        self.split       = split
-        self.n_points    = n_points
-        self.is_train    = (split == 'train')
-        self.transpose   = transpose
+        self.split               = split
+        self.n_points            = n_points
+        self.is_train            = (split == 'train')
+        self.transpose           = transpose
+        self.use_semantic_labels = bool(use_semantic_labels)
 
         resolved_root = _resolve_data_root(data_root)
         split_dir     = os.path.join(resolved_root, split)
+        tiles_dir     = os.path.join(resolved_root, 'tiles')
+        manifest_path = os.path.join(resolved_root, 'split_manifest.json')
 
-        if not os.path.exists(split_dir):
+        if os.path.isdir(split_dir):
+            # Classic {train,val,test}/ subfolder layout (also legacy SensatUrban_Out)
+            self.file_paths = sorted([
+                os.path.join(split_dir, f)
+                for f in os.listdir(split_dir)
+                if f.endswith('.npy') and not f.endswith('_labels.npy') and not f.startswith('._')
+            ])
+        elif os.path.isdir(tiles_dir):
+            # Labeled bundle layout: tiles/ + optional split_manifest.json
+            all_tile_files = sorted([
+                f for f in os.listdir(tiles_dir)
+                if f.endswith('.npy') and not f.endswith('_labels.npy') and not f.startswith('._')
+            ])
+            if os.path.isfile(manifest_path):
+                with open(manifest_path, 'r') as f:
+                    manifest = json.load(f)
+                if split not in manifest:
+                    raise KeyError(
+                        f"[ContextSensatUrbanDataset] Split '{split}' not found in '{manifest_path}'. "
+                        f"Available splits: {[k for k in ('train', 'val', 'test') if k in manifest]}"
+                    )
+                allowed_scenes = set(manifest[split])
+                self.file_paths = [
+                    os.path.join(tiles_dir, f)
+                    for f in all_tile_files
+                    if f.rsplit('_block_', 1)[0] in allowed_scenes
+                ]
+            else:
+                self.file_paths = [os.path.join(tiles_dir, f) for f in all_tile_files]
+        else:
             raise FileNotFoundError(
-                f"[ContextSensatUrbanDataset] Split directory not found: '{split_dir}'\n"
+                f"[ContextSensatUrbanDataset] Split directory not found: '{split_dir}' (nor '{tiles_dir}')\n"
                 f"Please verify preprocessed dataset location."
             )
 
-        # Collect all valid .npy block files in this split
-        self.file_paths = sorted([
-            os.path.join(split_dir, f)
-            for f in os.listdir(split_dir)
-            if f.endswith('.npy') and not f.startswith('._')
-        ])
-
         if len(self.file_paths) == 0:
             raise RuntimeError(
-                f"[ContextSensatUrbanDataset] No .npy files found in '{split_dir}'."
+                f"[ContextSensatUrbanDataset] No .npy files found for split '{split}' under '{resolved_root}'."
             )
 
         # Build fast index mapping filename -> absolute path across the entire data_root
@@ -120,9 +146,10 @@ class ContextSensatUrbanDataset(Dataset):
                 if f.endswith('.npy') and not f.startswith('._'):
                     self.npy_path_map[f] = os.path.join(root, f)
 
-        # Load Spatial Context metadata
+        # Load Spatial Context metadata (prefer data_root metadata if explicit path not found)
         resolved_nb_path = _resolve_file_path([
             neighbor_map_path,
+            os.path.join(resolved_root, "neighbor_map.json"),
             "datasets/neighbor_map.json",
             "neighbor_map.json",
             os.path.join(os.path.dirname(__file__), "neighbor_map.json"),
@@ -131,6 +158,7 @@ class ContextSensatUrbanDataset(Dataset):
 
         resolved_c_path = _resolve_file_path([
             tile_centroids_path,
+            os.path.join(resolved_root, "tile_centroids.json"),
             "datasets/tile_centroids.json",
             "tile_centroids.json",
             os.path.join(os.path.dirname(__file__), "tile_centroids.json"),
@@ -151,7 +179,7 @@ class ContextSensatUrbanDataset(Dataset):
             self.tile_centroids = json.load(f)
 
         print(f"[ContextSensatUrbanDataset] '{split}' split — {len(self.file_paths)} blocks | "
-              f"transpose={self.transpose} | context=True")
+              f"transpose={self.transpose} | context=True | semantic_labels={self.use_semantic_labels}")
 
     def __len__(self):
         return len(self.file_paths)
@@ -183,6 +211,7 @@ class ContextSensatUrbanDataset(Dataset):
         neighbor_fns    = self.neighbor_map.get(filename, [])
 
         neighbor_point_clouds = []
+        neighbor_label_arrays = []
         if target_centroid is not None and len(neighbor_fns) > 0:
             t_c = np.array(target_centroid, dtype=np.float32)
 
@@ -198,17 +227,54 @@ class ContextSensatUrbanDataset(Dataset):
                     else:
                         n_aligned = n_pts
                     neighbor_point_clouds.append(n_aligned)
+
+                    if self.use_semantic_labels:
+                        n_lbl_fn = n_fn.replace('.npy', '_labels.npy')
+                        n_lbl_path = self.npy_path_map.get(n_lbl_fn)
+                        if not n_lbl_path or not os.path.exists(n_lbl_path):
+                            raise FileNotFoundError(
+                                f"[ContextSensatUrbanDataset] Missing neighbor label file '{n_lbl_fn}' "
+                                f"for neighbor '{n_fn}'."
+                            )
+                        n_lbl = np.load(n_lbl_path).astype(np.uint8)
+                        assert n_pts.shape[0] == n_lbl.shape[0], (
+                            f"Point/label length mismatch for '{n_fn}': {n_pts.shape[0]} vs {n_lbl.shape[0]}"
+                        )
+                        neighbor_label_arrays.append(n_lbl)
                 else:
                     # Safe fallback if neighbor file is missing
                     neighbor_point_clouds.append(Pe.copy())
+                    if self.use_semantic_labels:
+                        neighbor_label_arrays.append(np.zeros(len(Pe), dtype=np.uint8))
 
         if len(neighbor_point_clouds) > 0:
             combined_neighbors = np.concatenate(neighbor_point_clouds, axis=0) # [4 * 1024, 3]
+            if self.use_semantic_labels:
+                combined_labels = np.concatenate(neighbor_label_arrays, axis=0)
         else:
             combined_neighbors = Pe.copy()
+            if self.use_semantic_labels:
+                combined_labels = np.zeros(len(Pe), dtype=np.uint8)
 
-        # Downsample combined neighbor cloud to exact N_POINTS (N_c=1024)
-        Pc = resample_pcd(combined_neighbors, self.n_points)
+        # Downsample combined neighbor cloud (and aligned labels if enabled) to exact N_POINTS
+        if self.use_semantic_labels:
+            assert combined_neighbors.shape[0] == combined_labels.shape[0], (
+                f"Combined neighbor xyz/label mismatch: {combined_neighbors.shape[0]} vs {combined_labels.shape[0]}"
+            )
+            current = len(combined_neighbors)
+            if current == self.n_points:
+                Pc = combined_neighbors
+                Pc_labels = combined_labels
+            else:
+                replace = current < self.n_points
+                indices = np.random.choice(current, self.n_points, replace=replace)
+                Pc = combined_neighbors[indices]
+                Pc_labels = combined_labels[indices]
+            assert Pc.shape[0] == Pc_labels.shape[0] == self.n_points, (
+                f"Resampled Pc/Pc_labels mismatch: {Pc.shape} vs {Pc_labels.shape}"
+            )
+        else:
+            Pc = resample_pcd(combined_neighbors, self.n_points)
 
         # Transpose tensors if requested
         Pe_t     = self._maybe_transpose(torch.from_numpy(Pe).float())
@@ -216,34 +282,43 @@ class ContextSensatUrbanDataset(Dataset):
         target_t = self._maybe_transpose(torch.from_numpy(target).float())
         Pc_t     = self._maybe_transpose(torch.from_numpy(Pc).float())
 
-        return {
+        item = {
             "Pe"    : Pe_t,      # [N, 3] or [3, N]
             "Pm"    : Pm_t,      # [N, 3] or [3, N]
             "Target": target_t,  # [N, 3] or [3, N]
             "Pc"    : Pc_t,      # [N, 3] or [3, N]
         }
+        if self.use_semantic_labels:
+            item["Pc_labels"] = torch.from_numpy(Pc_labels).long()  # [N]
+        return item
 
 
 # ==========================================
 # DATALOADER COLLATORS
 # ==========================================
 def _collate_as_tuple(batch):
-    """Collate into tuple: (Pe, Pm, Target, Pc)"""
+    """Collate into tuple: (Pe, Pm, Target, Pc) or (Pe, Pm, Target, Pc, Pc_labels)."""
     Pe     = torch.stack([b['Pe']     for b in batch])
     Pm     = torch.stack([b['Pm']     for b in batch])
     target = torch.stack([b['Target'] for b in batch])
     Pc     = torch.stack([b['Pc']     for b in batch])
+    if 'Pc_labels' in batch[0]:
+        Pc_labels = torch.stack([b['Pc_labels'] for b in batch])
+        return Pe, Pm, target, Pc, Pc_labels
     return Pe, Pm, target, Pc
 
 
 def _collate_as_dict(batch):
-    """Collate into dictionary {"Pe", "Pm", "Target", "Pc"}"""
-    return {
+    """Collate into dictionary {"Pe", "Pm", "Target", "Pc", (optional "Pc_labels")}."""
+    out = {
         'Pe'    : torch.stack([b['Pe']     for b in batch]),
         'Pm'    : torch.stack([b['Pm']     for b in batch]),
         'Target': torch.stack([b['Target'] for b in batch]),
         'Pc'    : torch.stack([b['Pc']     for b in batch]),
     }
+    if 'Pc_labels' in batch[0]:
+        out['Pc_labels'] = torch.stack([b['Pc_labels'] for b in batch])
+    return out
 
 
 # ==========================================
@@ -260,6 +335,7 @@ def get_context_dataloader(
     as_tuple=False,
     neighbor_map_path="datasets/neighbor_map.json",
     tile_centroids_path="datasets/tile_centroids.json",
+    use_semantic_labels=False,
 ):
     """Create and return a configured Context-Aware PyTorch DataLoader for SensatUrban blocks."""
     dataset = ContextSensatUrbanDataset(
@@ -269,6 +345,7 @@ def get_context_dataloader(
         transpose           = transpose,
         neighbor_map_path   = neighbor_map_path,
         tile_centroids_path = tile_centroids_path,
+        use_semantic_labels = use_semantic_labels,
     )
 
     is_train = (split == 'train')
